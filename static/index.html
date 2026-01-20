@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TurboPi Web Control</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --panel: #161922;
+      --accent: #3fb950;
+      --muted: #8b92a6;
+      --text: #e5e7ef;
+    }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", Tahoma, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+    }
+    header {
+      padding: 12px 16px;
+      background: var(--panel);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .status {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      font-size: 14px;
+    }
+    .pill {
+      padding: 4px 10px;
+      border-radius: 12px;
+      background: rgba(255,255,255,0.08);
+      color: var(--text);
+    }
+    .pill.error { background: #5b1b1b; color: #f6d6d6; }
+    .pill.ok { background: #1f4d2d; color: #c1f3d1; }
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 12px;
+      padding: 12px;
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid rgba(255,255,255,0.06);
+      border-radius: 10px;
+      overflow: hidden;
+      position: relative;
+    }
+    #stream {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #06070b;
+      display: block;
+    }
+    .overlay {
+      position: absolute;
+      bottom: 8px;
+      left: 12px;
+      padding: 8px 10px;
+      background: rgba(0,0,0,0.4);
+      border-radius: 8px;
+      font-size: 14px;
+      color: var(--text);
+    }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+      padding: 12px;
+    }
+    button {
+      padding: 12px;
+      border: none;
+      border-radius: 8px;
+      font-size: 14px;
+      cursor: pointer;
+      background: #222938;
+      color: var(--text);
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+    button:active { transform: translateY(1px); }
+    button.primary { background: var(--accent); color: #0b1a0f; font-weight: 600; }
+    button.danger { background: #c93b3b; color: #fff; }
+    .hint { color: var(--muted); font-size: 13px; }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="status">
+      <span class="pill" id="rpc-status">RPC: ...</span>
+      <span class="pill" id="hb-status">Heartbeat: ...</span>
+      <span class="pill" id="ping">Ping: -</span>
+      <span class="pill" id="voltage">V: -</span>
+      <span class="pill" id="sonar">Sonar: -</span>
+    </div>
+    <div class="hint">Controls: W/A/S/D move, Space stop, Q unload</div>
+  </header>
+  <main>
+    <div class="panel">
+      <img id="stream" src="/stream" alt="TurboPi stream">
+      <div class="overlay" id="overlay-text">Connecting...</div>
+    </div>
+    <div class="panel">
+      <div class="controls">
+        <button id="btn-forward">Вперед (W)</button>
+        <button id="btn-stop" class="danger">Стоп (Пробел)</button>
+        <button id="btn-left">Влево (A)</button>
+        <button id="btn-right">Вправо (D)</button>
+        <button id="btn-back">Назад (S)</button>
+        <button id="btn-unload" class="primary">Выгрузить (Q)</button>
+        <button id="head-up">Голова Вверх</button>
+        <button id="head-down">Голова Вниз</button>
+        <button id="head-left">Голова Влево</button>
+        <button id="head-right">Голова Вправо</button>
+        <button id="head-center" class="primary">Голова Центр</button>
+        <label class="hint" style="grid-column: span 2;">LED Hue
+          <input id="hue-slider" type="range" min="0" max="360" value="120" style="width: 100%;">
+        </label>
+      </div>
+      <div class="overlay" style="position: static; background: none; padding: 12px;">
+        <div class="hint">The page proxies MJPEG and JSON-RPC through localhost to avoid CORS. Leave this tab open to keep the stream alive.</div>
+      </div>
+    </div>
+  </main>
+  <script>
+    const KEY_TO_ANGLE = { w: 90, s: 270, a: 180, d: 0 };
+    const rpcStatus = document.getElementById("rpc-status");
+    const hbStatus = document.getElementById("hb-status");
+    const pingEl = document.getElementById("ping");
+    const overlayText = document.getElementById("overlay-text");
+    const voltage = document.getElementById("voltage");
+    const sonar = document.getElementById("sonar");
+
+    const TURN_ANGLES = new Set([0, 180]);
+    const TURN_PULSE_DURATION = 10; // ms
+    const TURN_REPEAT_INTERVAL = 150; // ms
+
+    let currentDir = null;
+    let lastSend = 0;
+    let hbTimer = null;
+    let sensorTimer = null;
+    let connected = false;
+    let activeAngles = [];
+    let headYaw = 0;
+    let headPitch = 0;
+    const activeTurnIntervals = new Set();
+    const keyTurnIntervals = new Map();
+    const turnTimeouts = new Map();
+
+    async function callRpc(method, params = []) {
+      const payload = { jsonrpc: "2.0", method, params, id: Date.now() };
+      const start = performance.now();
+      try {
+        const resp = await fetch("/rpc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const text = await resp.text();
+        let data;
+        try { data = JSON.parse(text); } catch (e) { throw new Error("Bad JSON"); }
+        const ok = data.result && data.result[0] === true;
+        const latency = Math.round(performance.now() - start);
+        pingEl.textContent = `Ping: ${latency} ms`;
+        return ok ? data : Promise.reject(data);
+      } catch (err) {
+        pingEl.textContent = "Ping: -";
+        throw err;
+      }
+    }
+
+    async function ensureControlMode() {
+      try {
+        await callRpc("LoadFunc", [1]);
+        await callRpc("StartFunc");
+        await callRpc("Heartbeat");
+        rpcStatus.textContent = "RPC: connected";
+        rpcStatus.className = "pill ok";
+        overlayText.textContent = "Use WASD or buttons to drive";
+        connected = true;
+        startHeartbeat();
+      } catch (e) {
+        rpcStatus.textContent = "RPC: error";
+        rpcStatus.className = "pill error";
+        overlayText.textContent = "RPC error, retrying...";
+        connected = false;
+        setTimeout(ensureControlMode, 1500);
+      }
+    }
+
+    function startHeartbeat() {
+      clearInterval(hbTimer);
+      clearInterval(sensorTimer);
+      hbTimer = setInterval(async () => {
+        try {
+          await callRpc("Heartbeat");
+          hbStatus.textContent = "Heartbeat: ok";
+          hbStatus.className = "pill ok";
+        } catch {
+          hbStatus.textContent = "Heartbeat: lost";
+          hbStatus.className = "pill error";
+          connected = false;
+          ensureControlMode();
+        }
+      }, 5000);
+      sensorTimer = setInterval(pollSensors, 2000);
+    }
+
+    async function pollSensors() {
+      if (!connected) return;
+      try {
+        const v = await callRpc("GetBatteryVoltage");
+        const val = Array.isArray(v.result) ? v.result[1] : null;
+        if (typeof val === "number") {
+          const volts = (val / 1000).toFixed(2);
+          voltage.textContent = `V: ${volts}V`;
+          voltage.className = "pill ok";
+        } else {
+          voltage.textContent = "V: -";
+          voltage.className = "pill";
+        }
+      } catch {
+        voltage.textContent = "V: -";
+        voltage.className = "pill error";
+      }
+      try {
+        const d = await callRpc("GetSonarDistance");
+        const dist = Array.isArray(d.result) ? d.result[1] : null;
+        if (typeof dist === "number") {
+          const cm = (dist / 10).toFixed(1);
+          sonar.textContent = `Sonar: ${cm}cm`;
+          sonar.className = "pill ok";
+        } else {
+          sonar.textContent = "Sonar: -";
+          sonar.className = "pill";
+        }
+      } catch {
+        sonar.textContent = "Sonar: -";
+        sonar.className = "pill error";
+      }
+    }
+
+    async function sendMovement(angle) {
+      if (!connected) return;
+      if (angle === currentDir && performance.now() - lastSend < 80) return;
+      try {
+        await callRpc("SetMovementAngle", [angle]);
+        currentDir = angle === -1 ? null : angle;
+        lastSend = performance.now();
+      } catch (e) {
+        console.warn("Movement failed", e);
+      }
+    }
+
+    function sendTurnPulse(angle) {
+      sendMovement(angle);
+      if (turnTimeouts.has(angle)) {
+        clearTimeout(turnTimeouts.get(angle));
+      }
+      const timeout = setTimeout(() => {
+        if (currentDir === angle) {
+          sendMovement(-1);
+        }
+        turnTimeouts.delete(angle);
+      }, TURN_PULSE_DURATION);
+      turnTimeouts.set(angle, timeout);
+    }
+
+    function forceStopAll() {
+      activeAngles = [];
+      for (const timeout of turnTimeouts.values()) {
+        clearTimeout(timeout);
+      }
+      turnTimeouts.clear();
+      for (const intervalId of activeTurnIntervals) {
+        clearInterval(intervalId);
+      }
+      activeTurnIntervals.clear();
+      for (const interval of keyTurnIntervals.values()) {
+        clearInterval(interval);
+      }
+      keyTurnIntervals.clear();
+      sendMovement(-1);
+    }
+
+    function driveFromActive(stopIfEmpty = false) {
+      if (activeAngles.length > 0) {
+        const angle = activeAngles[activeAngles.length - 1];
+        sendMovement(angle);
+      } else if (stopIfEmpty) {
+        sendMovement(-1);
+      }
+    }
+
+    function pressAngle(angle) {
+      if (TURN_ANGLES.has(angle)) {
+        sendTurnPulse(angle);
+        return;
+      }
+      if (!activeAngles.includes(angle)) {
+        activeAngles.push(angle);
+      }
+      driveFromActive(false);
+    }
+
+    function releaseAngle(angle) {
+      if (TURN_ANGLES.has(angle)) {
+        sendMovement(-1);
+        return;
+      }
+      activeAngles = activeAngles.filter(a => a !== angle);
+      driveFromActive(true);
+    }
+
+    function clamp(val, min, max) {
+      return Math.max(min, Math.min(max, val));
+    }
+
+    function driveHead() {
+      callRpc("SetPWMServo", [500, 2, 1, headYaw, 2, headPitch]).catch(() => {});
+    }
+
+    function headAdjust(dx, dy) {
+      headYaw = clamp(headYaw + dx, -80, 80);
+      headPitch = clamp(headPitch + dy, -45, 45);
+      driveHead();
+    }
+
+    function headCenter() {
+      headYaw = 0;
+      headPitch = 0;
+      driveHead();
+    }
+
+    function hueToRgb(h) {
+      const c = 1, x = 1 - Math.abs((h / 60) % 2 - 1), m = 0;
+      let r = 0, g = 0, b = 0;
+      if (h < 60) [r, g, b] = [c, x, 0];
+      else if (h < 120) [r, g, b] = [x, c, 0];
+      else if (h < 180) [r, g, b] = [0, c, x];
+      else if (h < 240) [r, g, b] = [0, x, c];
+      else if (h < 300) [r, g, b] = [x, 0, c];
+      else [r, g, b] = [c, 0, x];
+      return [r, g, b].map(v => Math.round((v + m) * 255));
+    }
+
+    function setHue(h) {
+      const [r, g, b] = hueToRgb(h);
+      callRpc("SetSonarRGB", [0, r, g, b]).catch(() => {});
+    }
+
+    function handleKeyDown(event) {
+      const key = event.key.toLowerCase();
+      if (key === "q") {
+        forceStopAll();
+        callRpc("UnloadFunc");
+        return;
+      }
+      if (key === " ") {
+        event.preventDefault();
+        forceStopAll();
+        return;
+      }
+      if (key in KEY_TO_ANGLE) {
+        event.preventDefault();
+        const angle = KEY_TO_ANGLE[key];
+        if (TURN_ANGLES.has(angle)) {
+          if (!keyTurnIntervals.has(angle)) {
+            sendTurnPulse(angle);
+            const interval = setInterval(() => sendTurnPulse(angle), TURN_REPEAT_INTERVAL);
+            keyTurnIntervals.set(angle, interval);
+          }
+        } else {
+          pressAngle(angle);
+        }
+      }
+    }
+
+    function handleKeyUp(event) {
+      const key = event.key.toLowerCase();
+      if (key in KEY_TO_ANGLE) {
+        const angle = KEY_TO_ANGLE[key];
+        if (!TURN_ANGLES.has(angle)) {
+          releaseAngle(angle);
+        } else {
+          if (keyTurnIntervals.has(angle)) {
+            clearInterval(keyTurnIntervals.get(angle));
+            keyTurnIntervals.delete(angle);
+          }
+          sendMovement(-1);
+        }
+      }
+    }
+
+    function attachHoldButton(id, angle) {
+      const el = document.getElementById(id);
+      let pointerId = null;
+      let turnInterval = null;
+
+      const start = (e) => {
+        e.preventDefault();
+        if (el.setPointerCapture) {
+          el.setPointerCapture(e.pointerId);
+        }
+        pointerId = e.pointerId;
+        if (TURN_ANGLES.has(angle)) {
+          sendTurnPulse(angle);
+          turnInterval = setInterval(() => sendTurnPulse(angle), TURN_REPEAT_INTERVAL);
+          activeTurnIntervals.add(turnInterval);
+        } else {
+          pressAngle(angle);
+        }
+      };
+
+      const stop = (e) => {
+        if (e) e.preventDefault();
+        if (pointerId !== null && el.releasePointerCapture) {
+          try {
+            el.releasePointerCapture(pointerId);
+          } catch (_) {}
+        }
+        pointerId = null;
+        if (TURN_ANGLES.has(angle)) {
+          if (turnInterval !== null) {
+            clearInterval(turnInterval);
+            activeTurnIntervals.delete(turnInterval);
+            turnInterval = null;
+          }
+          sendMovement(-1);
+        } else {
+          releaseAngle(angle);
+        }
+      };
+
+      el.addEventListener("pointerdown", start);
+      el.addEventListener("pointerup", stop);
+      el.addEventListener("pointercancel", stop);
+      el.addEventListener("pointerleave", (event) => {
+        if (TURN_ANGLES.has(angle)) {
+          stop(event);
+        }
+      });
+    }
+
+    attachHoldButton("btn-forward", 90);
+    attachHoldButton("btn-back", 270);
+    attachHoldButton("btn-left", 180);
+    attachHoldButton("btn-right", 0);
+    document.getElementById("btn-stop").onclick = () => { activeAngles = []; sendMovement(-1); };
+    document.getElementById("btn-unload").onclick = () => { activeAngles = []; sendMovement(-1); callRpc("UnloadFunc"); };
+
+    document.getElementById("head-up").onclick = () => headAdjust(-5, 0);
+    document.getElementById("head-down").onclick = () => headAdjust(5, 0);
+    document.getElementById("head-left").onclick = () => headAdjust(0, -5);
+    document.getElementById("head-right").onclick = () => headAdjust(0, 5);
+    document.getElementById("head-center").onclick = () => headCenter();
+    document.getElementById("hue-slider").addEventListener("input", (e) => setHue(parseInt(e.target.value, 10)));
+
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", forceStopAll);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        forceStopAll();
+      }
+    });
+
+    window.addEventListener("beforeunload", () => {
+      navigator.sendBeacon("/rpc", JSON.stringify({ jsonrpc: "2.0", method: "UnloadFunc", params: [], id: Date.now() }));
+    });
+
+    ensureControlMode();
+  </script>
+</body>
+</html>
